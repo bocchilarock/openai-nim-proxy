@@ -1,4 +1,4 @@
-// server.js - OpenAI to NVIDIA NIM Proxy (fix de errores en stream + mensajes vacíos)
+// server.js - OpenAI to NVIDIA NIM Proxy (sin thinking + fix errores stream)
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
@@ -13,8 +13,8 @@ app.use(express.urlencoded({ limit: '50mb', extended: true }));
 const NIM_API_BASE = process.env.NIM_API_BASE || 'https://integrate.api.nvidia.com/v1';
 const NIM_API_KEY = process.env.NIM_API_KEY;
 
+// false = no mostrar reasoning en la respuesta final
 const SHOW_REASONING = false;
-const ENABLE_THINKING_MODE = false;
 
 const MODEL_MAPPING = {
   'gpt-3.5-turbo': 'nvidia/llama-3.1-nemotron-ultra-253b-v1',
@@ -22,18 +22,16 @@ const MODEL_MAPPING = {
   'gpt-4-turbo': 'moonshotai/kimi-k2.6',
   'gpt-4o': 'deepseek-ai/deepseek-v4-pro',
   'claude-3-opus': 'nvidia/nemotron-3-ultra-550b-a55b',
-  'claude-3-sonnet': 'nvidia/nemotron-3.5-super-vl-120b-a12b' ,
+  'claude-3-sonnet': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
   'gemini-pro': 'nvidia/nemotron-3-nano-30b-a3b'
 };
 
-// Lee el body de error aunque axios esté en modo stream
 async function readErrorBody(error) {
   const res = error.response;
   if (!res) return { message: error.message || 'Request failed' };
 
   let data = res.data;
 
-  // Si es un stream, consumirlo
   if (data && typeof data.pipe === 'function') {
     try {
       const chunks = [];
@@ -60,7 +58,6 @@ async function readErrorBody(error) {
   }
 
   if (data && typeof data === 'object') {
-    // Evitar meter sockets u objetos circulares
     try {
       JSON.stringify(data);
       return data;
@@ -72,7 +69,6 @@ async function readErrorBody(error) {
   return { message: error.message || 'Request failed' };
 }
 
-// Quitar mensajes con content vacío (causa típica del 400 de NIM)
 function cleanMessages(messages) {
   if (!Array.isArray(messages)) return [];
   return messages
@@ -83,7 +79,6 @@ function cleanMessages(messages) {
 
       if (content == null) content = '';
       if (typeof content !== 'string') {
-        // Si viene como array (multimodal), convertir a texto simple
         if (Array.isArray(content)) {
           content = content
             .map(part => (typeof part === 'string' ? part : part?.text || ''))
@@ -99,7 +94,7 @@ function cleanMessages(messages) {
 }
 
 app.get('/health', (req, res) => {
-  res.json({ status: 'ok', service: 'NIM Proxy', streaming: true });
+  res.json({ status: 'ok', service: 'NIM Proxy', streaming: true, thinking: false });
 });
 
 app.get('/v1/models', (req, res) => {
@@ -134,17 +129,17 @@ app.post('/v1/chat/completions', async (req, res) => {
       messages: cleanedMessages,
       temperature: temperature ?? 0.8,
       max_tokens: max_tokens || 2048,
-      stream: !!stream
+      stream: !!stream,
+      // 🔥 APAGAR THINKING (Nemotron 3.5 Super VL y similares)
+      chat_template_kwargs: {
+        enable_thinking: false
+      },
+      reasoning_effort: 'none'
     };
 
     if (nimRequest.temperature > 1.0) nimRequest.temperature = 1.0;
     if (nimRequest.temperature < 0) nimRequest.temperature = 0;
-
     if (nimRequest.max_tokens > 4096) nimRequest.max_tokens = 4096;
-
-    if (ENABLE_THINKING_MODE) {
-      nimRequest.extra_body = { chat_template_kwargs: { thinking: true } };
-    }
 
     // ===== STREAMING =====
     if (stream) {
@@ -159,7 +154,7 @@ app.post('/v1/chat/completions', async (req, res) => {
           },
           responseType: 'stream',
           timeout: 300000,
-          validateStatus: () => true // para poder leer body si status >= 400
+          validateStatus: () => true
         }
       );
 
@@ -228,6 +223,7 @@ app.post('/v1/chat/completions', async (req, res) => {
     const choice = data.choices?.[0];
     let content = choice?.message?.content || '';
 
+    // Por si acaso viene reasoning_content, no lo mezclamos (SHOW_REASONING = false)
     if (SHOW_REASONING && choice?.message?.reasoning_content) {
       content = `<think>\n\( {choice.message.reasoning_content}\n</think>\n\n \){content}`;
     }
@@ -295,4 +291,5 @@ app.all('*', (req, res) => {
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`NIM Proxy running on port ${PORT}`);
+  console.log('Thinking: DISABLED (enable_thinking=false, reasoning_effort=none)');
 });
